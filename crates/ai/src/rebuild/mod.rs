@@ -1068,7 +1068,7 @@ impl Worker {
         // have moved it to another stack, which the recorded one doesn't show. An API builder over
         // SSH builds here, so only a coding agent on the other computer skips it.
         if !study::tools_run_remotely(remote, api.is_some()) && stacks::toolchain_in(&ws.app_dir()).is_none() {
-            missing_program_stop(&ws.manifest.stack, |p| craft_anything_platform::which(p).is_some(), craft_anything_platform::in_flatpak())?;
+            missing_program_stop(&ws.manifest.stack, program_there, craft_anything_platform::in_flatpak())?;
         }
         self.spend.key_billed = spending::key_billed(&entry.config);
         // A coding agent that says it uses an API key is held to the limit between turns, and
@@ -2464,4 +2464,10 @@ fn missing_program_stop(stack: &str, have: impl Fn(&str) -> bool, flatpak: bool)
         format!("{from}, then try again; or {OTHER_STACK}.")
     };
     Err(ToolError::new(ErrorCode::BadSettings, format!("{stack} is built with {program}, which isn't on this computer.")).with_remediation(remediation))
+}
+
+/// Whether a program a build needs is there and works: rustup's cargo proxy builds nothing until
+/// a toolchain is selected (#2252), so cargo is asked, like the engine inventory asks it.
+fn program_there(p: &str) -> bool {
+    craft_anything_platform::which(p).is_some_and(|found| p != "cargo" || craft_anything_engines::game::cargo_builds(&found))
 }

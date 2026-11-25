@@ -522,6 +522,8 @@ fn engines_list(ctx: &mut Ctx<'_>, _params: Value) -> Result<ToolOutput, ToolErr
         "engines": engines,
         "deep_mode": {"enabled": s.deep_mode, "ghidra": ghidra_st.install.as_ref().map(|i| i.launcher.display().to_string()), "ghidra_state": ghidra_state_name(&ghidra_st.state)},
         "game_engines": builders,
+        // #2252: rustup without a cargo that builds — the setup says to run `rustup default`.
+        "rustup": inv.rustup.map(|p| p.display().to_string()),
     })))
 }
 
