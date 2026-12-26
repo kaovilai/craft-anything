@@ -24,7 +24,7 @@ pub struct AgentModelPicker {
 }
 
 /// The UI keeps the draft; discovery, validation and persistence live in the AI layer.
-pub fn agent_model_picker(ui: &mut Ui, picker: &mut AgentModelPicker) -> bool {
+pub fn agent_model_picker(ui: &mut Ui, picker: &mut AgentModelPicker, saving: bool) -> bool {
     let t = Tokens::get(ui.ctx());
     let Some(result) = &picker.result else {
         ui.add(crate::widgets::Spinner::new().size(theme::CAPTION));
@@ -85,7 +85,9 @@ pub fn agent_model_picker(ui: &mut Ui, picker: &mut AgentModelPicker) -> bool {
     if unsupported {
         ui.label(RichText::new(tr("The saved thinking depth is unavailable for this model. Choose its default or an offered depth.")).color(t.warning));
     }
-    ui.add_enabled_ui(!missing && !unsupported, |ui| widgets::link(ui, "Apply").clicked()).inner
+    // A save already waiting for this AI: Apply can't act until it lands, so it's off, not a
+    // click that appears to do nothing.
+    ui.add_enabled_ui(!missing && !unsupported && !saving, |ui| widgets::link(ui, "Apply").clicked()).inner
 }
 
 /// One AI that could build.

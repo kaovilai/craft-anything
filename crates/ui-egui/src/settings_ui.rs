@@ -808,21 +808,24 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                         ui.label(format!("{}: {thinking}", tr("Thinking depth")));
                         if let Some(picker) = app.agent_model_picker.as_mut().filter(|p| p.context.backend.config.name == b.name) {
                             let previous = picker.model.clone();
-                            let apply = crate::builders::agent_model_picker(ui, picker);
+                            // A save already running for this AI: Apply is off until it lands.
+                            let apply = crate::builders::agent_model_picker(ui, picker, model_pending);
                             if picker.model != previous && craft_anything_ai::cli_agents::adapter_for(&b.model).model_catalog_depends_on_selection() {
                                 pick_agent_model = Some(b.name.clone());
-                            } else if apply && !model_pending {
+                            } else if apply {
                                 chosen_agent_model = Some((b.name.clone(), picker.model.clone(), picker.thinking));
                             }
-                            // A save already running for this AI: Apply waits, and says so, rather
-                            // than taking a click that appears to do nothing.
                             if model_pending {
                                 model_saving(ui, &t, &b.name);
                             }
                             ui.horizontal(|ui| {
-                                if widgets::link(ui, "Reload models").clicked() {
-                                    pick_agent_model = Some(b.name.clone());
-                                }
+                                // Reload waits too: its catalogue would be read against the
+                                // settings the save is about to replace.
+                                ui.add_enabled_ui(!model_pending, |ui| {
+                                    if widgets::link(ui, "Reload models").clicked() {
+                                        pick_agent_model = Some(b.name.clone());
+                                    }
+                                });
                                 if widgets::link(ui, "Cancel").clicked() {
                                     close_picker = true;
                                 }
@@ -939,10 +942,11 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                                     ui.add(egui::Label::new(RichText::new(error).color(t.danger)).wrap());
                                     // The retry waits for a pending save as well: a reload would
                                     // replace the draft with one that isn't saving.
-                                    let retry = icons::button(ui, "refresh-cw", theme::ControlSize::Small, false, "Load model options");
-                                    if !model_pending && retry.clicked() {
-                                        tune_models.push(b.name.clone());
-                                    }
+                                    ui.add_enabled_ui(!model_pending, |ui| {
+                                        if icons::button(ui, "refresh-cw", theme::ControlSize::Small, false, "Load model options").clicked() {
+                                            tune_models.push(b.name.clone());
+                                        }
+                                    });
                                 } else {
                                     ui.add(crate::widgets::Spinner::new().size(theme::CAPTION).color(t.accent));
                                 }
@@ -2690,7 +2694,7 @@ mod tests {
                 theme::install_fonts(ui.ctx());
                 return;
             }
-            crate::builders::agent_model_picker(ui, &mut picker);
+            crate::builders::agent_model_picker(ui, &mut picker, false);
         });
         harness.get_by_label("Model").click();
         harness.run_steps(3);
@@ -2725,7 +2729,7 @@ mod tests {
                     theme::install_fonts(ui.ctx());
                     return;
                 }
-                crate::builders::agent_model_picker(ui, &mut picker);
+                crate::builders::agent_model_picker(ui, &mut picker, false);
             });
             harness.get_by_label(format!("No chat models are visible in {name}. Check its setup, then reload.").as_str());
             harness.get_by_label(format!("The saved model is no longer visible. Choose another model or the {name} default.").as_str());
