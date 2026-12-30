@@ -260,9 +260,19 @@ impl CraftApp {
         }
     }
 
+    /// Whether an update is installing. It closes the app, so no build starts meanwhile: each one
+    /// waits in the queue (`RunSet::set_held`), and starts if the update fails.
+    pub(crate) fn installing_update(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.updates.installing();
+        #[cfg(target_arch = "wasm32")]
+        false
+    }
+
     /// Start a run, or queue it when as many as Settings allows are already building.
     fn launch(&mut self, ws: Workspace, opts: RunOptions) -> Result<Started, craft_anything_engine::evidence::ToolError> {
         self.runs.set_limit(self.settings.build.parallel);
+        self.runs.set_held(self.installing_update());
         // Cleared even when the start fails, so an error card never shows an earlier run's use,
         // but not for a second start of a project already building, which is turned down.
         if !self.runs.is_running(&ws.root) && self.runs.position(&ws.root).is_none() {
@@ -301,7 +311,11 @@ impl CraftApp {
             Ok(Started::Queued { .. }) => {
                 self.start_refused.remove(&ws.root);
                 self.remember_queued_user(&ws.root);
-                self.toast(tr("Another build is working, so this one waits its turn."), false);
+                if self.installing_update() {
+                    self.toast(tr("An update is installing, so this build waits until it's done."), false);
+                } else {
+                    self.toast(tr("Another build is working, so this one waits its turn."), false);
+                }
             }
             Err(e) => {
                 self.start_refused.insert(ws.root.clone());
@@ -614,6 +628,7 @@ impl CraftApp {
         }
         self.conversation_jobs.language = Some(language);
         self.runs.set_limit(self.settings.build.parallel);
+        self.runs.set_held(self.installing_update());
         let mut events = std::mem::take(&mut self.conversation_jobs.bookkeeping);
         let already_displayed = events.len();
         events.extend(self.runs.poll(&self.hub));
@@ -1220,6 +1235,8 @@ pub struct Facts {
     pub program: bool,
     /// Pictures of the original to match.
     pub references: usize,
+    /// An API builder's conversation is kept, also from a turn that ended before any reply.
+    pub transcript: bool,
     /// Generated assets: how many, what they cost.
     pub assets: (usize, f64),
     /// The builder's open questions, most important first.
@@ -1235,6 +1252,7 @@ impl Facts {
             site: rebuild::site_dir(&dir).is_some(),
             program: craft_anything_engine::outputs::launch_in(&dir, godot, cargo).is_some(),
             references: ws.references().len(),
+            transcript: ws.transcript_path().is_file(),
             // Summed from +0.0: an empty f64 `sum()` is -0.0, shown as "$-0.00".
             // A failed generation that may have been charged has a cost but no file.
             assets: (a.iter().filter(|x| !x.file.is_empty()).count(), a.iter().fold(0.0, |s, x| s + x.cost_usd)),
@@ -1573,7 +1591,11 @@ fn current_step(app: &CraftApp, ws: &Workspace) -> Option<(Step, bool)> {
     if ws.manifest.status == Status::Ready && !running {
         return Some((Step::Done, false));
     }
-    let last = app.state.feed.iter().rev().find_map(|i| if let FeedItem::Step { step, .. } = i { Some(*step) } else { None })?;
+    // Asking for a new conversation adds a line, and the build is still where it was.
+    let last = app.state.feed.iter().rev().find_map(|i| match i {
+        FeedItem::Step { step, .. } if !is_fresh_conversation_note(i) => Some(*step),
+        _ => None,
+    })?;
     // Before its first step, the last one in the feed is where the run before it ended.
     if running && last == Step::Done {
         return None;
@@ -1766,6 +1788,7 @@ fn side(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
         {
             app.ask_pin(&ws.root);
         }
+        fresh_conversation_row(app, ui, ws);
         crate::manage::rows(app, ui, ws);
         if !app.beginner()
             && widgets::action_row(ui, "microscope", "Open in the workbench", false).on_hover_text(tr("The full toolset, evidence and logs.")).clicked()
@@ -1790,6 +1813,31 @@ fn side(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
         limits_card(app, ui, ws);
     });
     ui.add_space(theme::space::LG);
+}
+
+/// Start the builder's next turn in a new conversation (#2436): a long one is sent again on every
+/// turn. Only for a project that has had a builder turn, and not while it builds or waits to;
+/// once asked, a line says so instead.
+fn fresh_conversation_row(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
+    let m = &ws.manifest;
+    if app.runs.is_busy(&ws.root) || (m.agent_session.is_none() && m.last_reply.is_empty() && !app.facts.transcript) {
+        return;
+    }
+    if m.fresh_conversation {
+        let t = Tokens::get(ui.ctx());
+        ui.horizontal(|ui| {
+            ui.add_space(theme::space::SM + theme::ControlSize::Medium.icon());
+            let words = tr("The builder's next turn starts a new conversation.");
+            ui.add(egui::Label::new(RichText::new(words).color(t.text_faint).size(theme::CAPTION).line_height(Some(theme::leading(theme::CAPTION)))).wrap());
+        });
+        return;
+    }
+    if widgets::action_row(ui, "message-square", "Start a new builder conversation", false)
+        .on_hover_text(tr("The builder's next turn starts fresh from the brief and what the project kept, instead of carrying the whole earlier conversation. Long builds cost much less this way."))
+        .clicked()
+    {
+        app.act(craft_anything_ai::rebuild::tools::FRESH_CONVERSATION_TOOL, serde_json::json!({"project": ws.root}), tr("Start a new builder conversation"));
+    }
 }
 
 /// How to see what was made: open the built site, or start the built program.
@@ -2235,6 +2283,11 @@ fn size_mark(item: &FeedItem) -> Option<SizeMark> {
     Some((std::mem::discriminant(item), a, b))
 }
 
+/// The line left by asking for a new builder conversation: nothing has run since what's above it.
+fn is_fresh_conversation_note(item: &FeedItem) -> bool {
+    matches!(item, FeedItem::Step { text, .. } if text == craft_anything_engine::workspace::FRESH_CONVERSATION_NOTE)
+}
+
 /// Whether items out of view are needed this frame: a screen reader reads them, the keyboard may
 /// move into them or be in them, and a selection that loses an end is dropped.
 fn needs_whole_feed(ui: &Ui) -> bool {
@@ -2354,7 +2407,8 @@ fn draw_items(
                         {
                             app.open_log(l);
                         }
-                        let last = i + 1 == items.len();
+                        // Asking for a new conversation (#2436) adds a line, and the build still failed.
+                        let last = items[i + 1..].iter().all(is_fresh_conversation_note);
                         // A pause or a stop part-way gets the Continue card below instead.
                         if last && !app.running() && !can_continue(app, ws) {
                             ui.add_space(theme::space::SM);
@@ -3289,6 +3343,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn asking_for_a_new_conversation_leaves_progress_where_the_build_stopped() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(d.path(), "Alpha", "A notes app", TargetRef::None).unwrap();
+        ws.set_status(Status::Checking, "Checking…").unwrap();
+        let mut app = app_with_runs(&rebuild::StandIns::new());
+        let note = craft_anything_engine::workspace::FRESH_CONVERSATION_NOTE;
+        app.state.feed = vec![FeedItem::Step { step: Step::Check, text: "Checking…".into() }, FeedItem::Step { step: Step::Build, text: note.into() }];
+        assert_eq!(current_step(&app, &ws), Some((Step::Check, false)));
+    }
+
     /// #3096: a follow-up to a project whose last build was Ready shows the run that is going: its
     /// status, its stage and its plan, not the Ready, all-done stages and "Stopped here" the last
     /// run left.
@@ -3557,6 +3622,95 @@ mod tests {
             }
             app.runs.stop_all();
         }
+    }
+
+    /// A project being created starts its build when its job ends, so an update doesn't install
+    /// (and close the app) until then.
+    #[test]
+    fn an_update_waits_for_a_project_being_created() {
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        assert!(app.safe_to_install());
+        app.creating = Some(1);
+        assert!(!app.safe_to_install(), "the creation isn't finished");
+    }
+
+    /// An update closes the app, so no build starts while it installs, whatever starts it (here a
+    /// message whose pictures a hidden job copied). The build waits, and starts if the update
+    /// fails.
+    #[test]
+    fn a_build_waits_while_an_update_installs() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Alpha", "Make Alpha", TargetRef::None).unwrap();
+        let runs = rebuild::StandIns::new();
+        let mut app = app_with_runs(&runs);
+        app.open_workspace(ws.clone());
+        settle_conversation(&mut app);
+        let ctx = egui::Context::default();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        app.updates.install_using(&ctx, move || {
+            let _ = wait.recv();
+            Err("the download failed".into())
+        });
+        let root = ws.root.clone();
+        app.jobs
+            .spawn("Attach pictures", false, move |_| Ok(Done::Attached { root, text: "Add a title".into(), attachments: Vec::new(), files: Ok(Vec::new()) }));
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut pass = |app: &mut CraftApp| {
+            let _ = ctx.run_logic(&egui::RawInput::default(), |ctx| eframe::App::logic(app, ctx, &mut frame));
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.runs.position(&ws.root).is_none() && std::time::Instant::now() < deadline {
+            pass(&mut app);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.runs.position(&ws.root).is_some(), "the message's build waits in the queue");
+        assert!(runs.started().is_empty(), "no build starts while the update installs");
+        release.send(()).unwrap();
+        while !runs.started().contains(&ws.root) && std::time::Instant::now() < deadline {
+            pass(&mut app);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!app.updates.installing(), "the update failed");
+        assert!(runs.started().contains(&ws.root), "the build starts once the update failed");
+        app.runs.stop_all();
+    }
+
+    /// A build's question asks for attention while the window is hidden, when only `App::logic`
+    /// runs, but not while the window is in front.
+    #[test]
+    fn a_question_asks_for_attention_while_the_window_is_hidden() {
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        let ctx = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut asked = |app: &mut CraftApp, focused: bool| {
+            app.attention = true;
+            let mut input = egui::RawInput::default();
+            input.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(focused);
+            let output = ctx.run_logic(&input, |ctx| eframe::App::logic(app, ctx, &mut frame));
+            output.viewport_commands.values().flatten().any(|c| matches!(c, egui::ViewportCommand::RequestUserAttention(_)))
+        };
+        assert!(asked(&mut app, false), "a hidden window asks for attention");
+        assert!(!asked(&mut app, true), "a window in front doesn't");
+    }
+
+    /// While the window is hidden, eframe runs only `App::logic`: a queued build still starts
+    /// when the one before it ends.
+    #[test]
+    fn a_queued_build_starts_while_the_window_is_hidden() {
+        let d = tempfile::tempdir().unwrap();
+        let a = Workspace::create(d.path(), "Alpha", "Make Alpha", TargetRef::None).unwrap();
+        let b = Workspace::create(d.path(), "Beta", "Make Beta", TargetRef::None).unwrap();
+        let runs = rebuild::StandIns::new();
+        let mut app = app_with_runs(&runs);
+        app.runs.start(&app.hub, a.clone(), RunOptions::default()).unwrap();
+        app.runs.start(&app.hub, b.clone(), RunOptions::default()).unwrap();
+        assert!(!runs.started().contains(&b.root), "Beta waits for Alpha");
+        runs.finish(&a.root);
+        let ctx = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        let _ = ctx.run_logic(&egui::RawInput::default(), |ctx| eframe::App::logic(&mut app, ctx, &mut frame));
+        assert!(runs.started().contains(&b.root), "Beta starts with no ui pass");
+        app.runs.stop_all();
     }
 
     #[test]
