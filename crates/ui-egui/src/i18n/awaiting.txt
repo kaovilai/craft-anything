@@ -260,4 +260,5 @@ Model servers on this computer, such as llama.cpp, LM Studio or Ollama, are foun
 Show {n} more
 Show fewer
 Saving…
+It ran and finished.
 Built by: {choice}
