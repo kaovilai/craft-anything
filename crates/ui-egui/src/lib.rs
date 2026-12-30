@@ -281,14 +281,14 @@ pub enum Done {
     /// check that asked: a result from before a save or another check is stale.
     BackendKeys {
         request: u64,
-        keys: std::collections::BTreeMap<String, bool>,
+        keys: std::collections::BTreeMap<String, craft_anything_ai::BackendKeyState>,
     },
     /// A saved-key mutation finished: the refreshed status, the error to report (if any), and the
     /// key that was saved so a matching draft can be cleared.
     BackendKeyResult {
         request: u64,
         name: String,
-        keys: std::collections::BTreeMap<String, bool>,
+        keys: std::collections::BTreeMap<String, craft_anything_ai::BackendKeyState>,
         error: Option<String>,
         saved_key: Option<String>,
         forgot: bool,
@@ -425,6 +425,16 @@ pub struct TargetInfo {
     pub path: PathBuf,
     pub sha256: String,
     pub bytes: Arc<[u8]>,
+    /// Whether the built-in decoder can read this target's code (native kinds only).
+    pub decoder: bool,
+}
+
+/// The decoder answer cached for this exact open target, if the last snapshot has it. The match
+/// is on id, hash and kind together, never the hash alone: the same bytes can be open twice under
+/// different kinds (an unsupported-architecture ELF, and the same file declared raw x86), and
+/// those two have different answers.
+fn cached_decoder(previous: &[TargetInfo], id: &str, sha256: &str, kind: TargetKind) -> Option<bool> {
+    previous.iter().find(|p| p.id == id && p.sha256 == sha256 && p.kind == kind).map(|p| p.decoder)
 }
 
 /// Cached choices and editable values for one backend/model. Changes save immediately; controls
@@ -693,10 +703,10 @@ pub struct CraftApp {
     /// Which asset providers have a key set up, by provider id (`None` until checked; the keys
     /// themselves never come into the app).
     pub asset_keys: Option<std::collections::BTreeMap<String, bool>>,
-    /// Which API backends have a key saved in the app, by backend name (`None` until checked; the
+    /// Each API backend's saved-key state in the app, by backend name (`None` until checked; the
     /// keys themselves never come into the app). `backend_keys_request` drops a result from before
     /// a save or a newer check.
-    pub backend_keys: Option<std::collections::BTreeMap<String, bool>>,
+    pub backend_keys: Option<std::collections::BTreeMap<String, craft_anything_ai::BackendKeyState>>,
     backend_keys_request: u64,
     /// The newest backends snapshot shown (`Done::Backends`): one read before it, from a job that
     /// finished later, is dropped, so a slow refresh can't put back what a save just changed.
@@ -1220,6 +1230,7 @@ impl CraftApp {
             return;
         }
         let Some(s) = self.engine.try_session() else { return };
+        let previous = &self.view.targets;
         let targets = s
             .targets()
             .map(|t| TargetInfo {
@@ -1229,6 +1240,9 @@ impl CraftApp {
                 path: t.target.path.clone(),
                 sha256: t.target.sha256.clone(),
                 bytes: t.target.bytes.clone(),
+                // Parsing the image to learn this is done once per open target, not per refresh.
+                decoder: cached_decoder(previous, &t.target.id, &t.target.sha256, t.target.kind)
+                    .unwrap_or_else(|| craft_anything_engine::tools::native_common::decoder_supported(&t.target)),
             })
             .collect();
         let project_root = s.project.as_ref().map(|p| p.root.clone());
@@ -1335,7 +1349,7 @@ impl CraftApp {
                     && chat
                     && params.get("path").is_none()
                     && params.get("target_id").is_none()
-                    && matches!(id.as_str(), "core_target_triage" | "core_overview_show" | "native_overview")
+                    && (matches!(id.as_str(), "core_target_triage" | "core_overview_show" | "native_overview") || chat::is_local_tool(&id))
             } else {
                 false
             };
@@ -1702,6 +1716,15 @@ impl CraftApp {
         if let Some(tool) = self.first_look_tool() {
             self.run_tool_with(tool, json!({}), Route::Chat { intro: intro.to_string(), cta }, Consent::NotAsked, detach_workspace);
         }
+    }
+
+    /// Without an AI: `question` (shown as the person's message) is answered by the built-in `tool`
+    /// on the active target, as a proof card. It never runs the first look, which it would repeat
+    /// (#3397).
+    pub fn ask_local(&mut self, question: &str, tool: &str) {
+        self.state.chat.push(ChatItem::User(question.to_string()));
+        let intro = tr("There's no AI brain set up yet, so here's what the built-in engines found:");
+        self.run_tool_with(tool, json!({}), Route::Chat { intro, cta: true }, Consent::NotAsked, true);
     }
 
     /// Load the current rail list if it hasn't been.
@@ -3679,6 +3702,31 @@ mod backend_snapshot_tests {
         );
         assert!(!app.state.chat.iter().any(|item| matches!(item, ChatItem::Error { .. })));
 
+        // 3c. A no-AI local question (`ask_local`) detaches A too, and gets the same "Open something
+        //     first" guidance as the first look, not an error card, since its target vanished.
+        attach();
+        app.state.chat.clear();
+        engine.session().add_target(craft_anything_engine::Target::from_bytes(file_b.clone(), "other.bin".into(), b"unrelated target B".to_vec()));
+        app.mark_dirty();
+        app.refresh_view();
+        let chat_before = app.chat_jobs.len();
+        app.ask_local("What readable text is inside?", "native_strings_browse");
+        let local_jobs: Vec<u64> = app.chat_jobs[chat_before..].to_vec();
+        assert!(!local_jobs.is_empty(), "ask_local spawned a chat job");
+        drain_jobs(&mut app, &local_jobs);
+        assert!(engine.session().project.is_none(), "ask_local detached build workspace A");
+        assert!(
+            matches!(app.state.chat.first(), Some(ChatItem::User(q)) if q == "What readable text is inside?"),
+            "the question is shown as the person's message: {:?}",
+            app.state.chat
+        );
+        assert!(
+            app.state.chat.iter().any(|item| matches!(item, ChatItem::Assistant { text, .. } if text.contains("Open something first"))),
+            "a detached local question guides the user to open something first: {:?}",
+            app.state.chat
+        );
+        assert!(!app.state.chat.iter().any(|item| matches!(item, ChatItem::Error { .. })), "{:?}", app.state.chat);
+
         // 4. "A game's files": each GameFiles action re-attaches A first, drains its own job(s),
         //    and asserts A was detached and its tool was not journaled into A.
         attach();
@@ -4272,5 +4320,26 @@ mod notice_tests {
         }
         assert!(!app.busy(), "nothing else is going on");
         assert!(delay <= Duration::from_secs(1), "{delay:?}");
+    }
+}
+
+#[cfg(test)]
+mod target_info_tests {
+    use super::*;
+
+    fn info(id: &str, kind: TargetKind, decoder: bool) -> TargetInfo {
+        TargetInfo { id: id.into(), name: "app".into(), kind, path: "app".into(), sha256: "same-bytes".into(), bytes: Arc::from([]), decoder }
+    }
+
+    /// The same bytes open as an unsupported ELF and as raw x86 keep their own decoder answers:
+    /// neither inherits the other's from the snapshot cache (#3397).
+    #[test]
+    fn the_decoder_cache_never_crosses_between_kinds_of_the_same_bytes() {
+        let previous = vec![info("t_elf", TargetKind::Elf, false), info("t_raw", TargetKind::RawBinary, true)];
+        assert_eq!(cached_decoder(&previous, "t_elf", "same-bytes", TargetKind::Elf), Some(false));
+        assert_eq!(cached_decoder(&previous, "t_raw", "same-bytes", TargetKind::RawBinary), Some(true));
+        // A reopened target (new id, or same id under another kind) is worked out afresh.
+        assert_eq!(cached_decoder(&previous, "t_new", "same-bytes", TargetKind::Elf), None);
+        assert_eq!(cached_decoder(&previous, "t_elf", "same-bytes", TargetKind::RawBinary), None);
     }
 }
